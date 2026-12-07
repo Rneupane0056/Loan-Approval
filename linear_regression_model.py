@@ -21,13 +21,14 @@ HOW TO RUN (one file, one command per step)
     python linear_regression_model.py prep    --raw data/raw --pq data/pq
     python linear_regression_model.py fit     --pq data/pq --out outputs
     python linear_regression_model.py by-year --pq data/pq --out outputs
-    python linear_regression_model.py all     --raw data/raw --pq data/pq --out outputs   (all three)
+    python linear_regression_model.py demographics --pq data/pq --out outputs [--names lender_names.csv]
+    python linear_regression_model.py all     --raw data/raw --pq data/pq --out outputs   (all steps)
 
     data/raw/NC, data/raw/SC, data/raw/TX hold the unzipped HMDA files, named like "state_NC 2024.csv".
 
 SECTIONS OF THIS FILE
     1 Settings   2 Data prep (CSV -> parquet)   3 Data definitions   4 Model   5 Analyses
-    6 Results by year   7 Commands
+    6 Results by year   6b With and without demographics   7 Commands
 
 Written with the help of Claude (Anthropic), as permitted by the course.
 """
@@ -239,12 +240,15 @@ class LenderDesign:
     """Learns encodings on the training rows, then turns any table into the sparse matrix
 
         X = [ pooled features | lender dummies | lender dummies x slope features ]
+
+    `extra_categorical` adds inputs to the pooled part (used to add demographics in section 6b).
     """
 
-    def __init__(self, train):
+    def __init__(self, train, extra_categorical=()):
         self.pooled = ColumnTransformer([
             ("num", StandardScaler(), NUMERIC),
-            ("cat", OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=20), CATEGORICAL),
+            ("cat", OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=20),
+             CATEGORICAL + list(extra_categorical)),
         ]).fit(train)
         self.lender_onehot = OneHotEncoder(handle_unknown="ignore").fit(train[["lei"]])
         self.lenders = self.lender_onehot.categories_[0]
@@ -688,6 +692,122 @@ def run_by_year(pq_dir, out_dir):
 
 
 # ========================================================================================
+# 6b. WITH AND WITHOUT DEMOGRAPHICS
+#     A. Does adding race, ethnicity and sex as inputs change the fit or the lender ranking?
+#     B. Price gaps by group: raw, and after loan features and lender are held fixed.
+#     C. Lender by lender: do Black borrowers pay more than White borrowers at the same lender?
+#   Not proof of discrimination: HMDA has no credit score.
+# ========================================================================================
+DEMOGRAPHIC_INPUTS = ["race", "ethnicity", "sex"]
+GROUP_CONTRASTS = [  # (column, group, reference group)
+    ("race", "Black or African American", "White"),
+    ("race", "Asian", "White"),
+    ("race", "American Indian or Alaska Native", "White"),
+    ("ethnicity", "Hispanic or Latino", "Not Hispanic or Latino"),
+    ("sex", "Female", "Male"),
+]
+MIN_GROUP_LOANS = 100            # loans from each group a lender needs for the lender-by-lender view
+
+
+def shrink(estimate, se):
+    """Partial pooling: pull each lender's estimate toward the average, more so when it is noisy."""
+    centre = np.average(estimate, weights=1 / se ** 2)
+    tau2 = max(np.var(estimate) - np.mean(se ** 2), 1e-9)
+    return centre + tau2 / (tau2 + se ** 2) * (estimate - centre)
+
+
+def load_lender_names(path):
+    """LEI -> name from a JSON object {lei: name} or a CSV with columns lei,name. None if no file given."""
+    if not path:
+        return None
+    if path.endswith(".json"):
+        return pd.Series(json.load(open(path)))
+    return pd.read_csv(path).set_index("lei")["name"]
+
+
+def run_demographics(pq_dir, out_dir, names_path=None):
+    """Fit the price model with and without race, ethnicity and sex, and compare."""
+    nc, _ = build_nc_sample(pq_dir)
+    train, test = nc[nc.split == "train"], nc[nc.split == "test"]
+    year_means = train.groupby("activity_year").spread.mean()
+    year_mean = test.activity_year.map(year_means).values
+    out = {}
+
+    # A. Fit and lender ranking, without vs with demographic inputs
+    designs = {"without": LenderDesign(train), "with": LenderDesign(train, DEMOGRAPHIC_INPUTS)}
+    fitted = {}
+    for label, d in designs.items():
+        X_train = d.transform(train)
+        gram = Gram.from_data(X_train, train.spread)
+        X_test = d.transform(test)
+        fitted[label] = dict(design=d, X_train=X_train, gram=gram,
+                             levels=fit_ols(d, gram), slopes=fit_ols(d, gram, lender_slopes=True))
+        out[f"fit_{label}_demographics"] = {
+            m: score_predictions(test.spread, fitted[label][m].predict(X_test), year_mean)
+            for m in ["levels", "slopes"]}
+    a0, a1 = fitted["without"]["levels"].lender_intercepts, fitted["with"]["levels"].lender_intercepts
+    cheapest = lambda a: set(np.argsort(a)[:10])
+    out["lender_ranking_change"] = dict(
+        spearman_lender_levels=float(spearmanr(a0, a1).correlation),
+        cheapest_10_overlap=len(cheapest(a0) & cheapest(a1)))
+
+    # B. Price gaps by group: raw difference, and the OLS coefficient with lender-clustered 95% interval
+    f = fitted["with"]
+    use = model_columns(f["design"])
+    cov = clustered_covariance(f["X_train"], train.spread, f["levels"], f["gram"], use,
+                               f["X_train"][:, f["design"].intercept_cols])
+    names = list(f["design"].pooled.get_feature_names_out())
+    gaps = []
+    for col, grp, ref in GROUP_CONTRASTS:
+        vec = np.zeros(len(use))
+        vec[names.index(f"cat__{col}_{grp}")], vec[names.index(f"cat__{col}_{ref}")] = 1, -1
+        est, se = vec @ f["levels"].weights[use], float(np.sqrt(vec @ cov @ vec))
+        gaps.append(dict(group=grp, reference=ref, loans_in_group=int((nc[col] == grp).sum()),
+                         raw_gap=float(nc.spread[nc[col] == grp].mean() - nc.spread[nc[col] == ref].mean()),
+                         adjusted_gap=float(est), ci_low=float(est - 1.96 * se), ci_high=float(est + 1.96 * se)))
+    out["price_gaps_by_group"] = gaps
+
+    # C. Lender by lender: leftover price from the model WITHOUT demographics, compared between groups
+    d0 = fitted["without"]["design"]
+    nc = nc.assign(leftover=nc.spread.values - fitted["without"]["slopes"].predict(d0.transform(nc)))
+    lender_names = load_lender_names(names_path)
+    frames, summary = [], {}
+    for col, grp, ref in GROUP_CONTRASTS:
+        s = nc[nc[col].isin([grp, ref])].assign(in_group=lambda x: x[col] == grp)
+        st = s.groupby(["lei", "in_group"]).leftover.agg(["mean", "var", "size"]).unstack()
+        t = pd.DataFrame({"n_group": st["size"][True], "n_reference": st["size"][False],
+                          "gap": st["mean"][True] - st["mean"][False],
+                          "gap_se": np.sqrt(st["var"][True] / st["size"][True] + st["var"][False] / st["size"][False])})
+        t = t[(t.n_group >= MIN_GROUP_LOANS) & (t.n_reference >= MIN_GROUP_LOANS)].dropna()
+        if len(t) < 5:
+            continue
+        t["gap_shrunk"] = shrink(t.gap.values, t.gap_se.values)
+        t["group"], t["reference"] = grp, ref
+        if lender_names is not None:
+            t["name"] = t.index.map(lender_names)
+        summary[grp] = dict(lenders=len(t), median_gap=float(t.gap.median()),
+                            group_pays_more_clearly=int((t.gap - 1.96 * t.gap_se > 0).sum()),
+                            group_pays_less_clearly=int((t.gap + 1.96 * t.gap_se < 0).sum()))
+        frames.append(t.reset_index())
+    out["lender_by_lender_summary"] = summary
+
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "demographics_results.json"), "w") as fh:
+        json.dump(out, fh, indent=2, default=float)
+    pd.DataFrame(gaps).to_csv(os.path.join(out_dir, "price_gaps_by_group.csv"), index=False)
+    pd.concat(frames).to_csv(os.path.join(out_dir, "price_gaps_by_lender.csv"), index=False)
+
+    pd.set_option("display.width", 200)
+    for label in ["without", "with"]:
+        r = out[f"fit_{label}_demographics"]
+        print(f"{label:7s} demographics: within-year variance explained  levels "
+              f"{100 * r['levels']['within_year_var_explained']:.2f}%  slopes {100 * r['slopes']['within_year_var_explained']:.2f}%")
+    print("lender ranking change:", out["lender_ranking_change"])
+    print(pd.DataFrame(gaps).round(3).to_string(index=False))
+    print(json.dumps(summary, indent=1))
+
+
+# ========================================================================================
 # 7. COMMANDS
 # ========================================================================================
 def main():
@@ -696,13 +816,16 @@ def main():
     p_prep = sub.add_parser("prep", help="convert raw HMDA CSVs to parquet (run once)")
     p_fit = sub.add_parser("fit", help="fit and test the price models")
     p_year = sub.add_parser("by-year", help="results by year, and a model per year")
+    p_demo = sub.add_parser("demographics", help="price model with and without race, ethnicity and sex")
     p_all = sub.add_parser("all", help="prep, fit and by-year in order")
     for p in (p_prep, p_all):
         p.add_argument("--raw", required=True, help="folder with NC/, SC/, TX/ subfolders of HMDA CSVs")
-    for p in (p_prep, p_fit, p_year, p_all):
+    for p in (p_prep, p_fit, p_year, p_demo, p_all):
         p.add_argument("--pq", required=True, help="folder for the parquet files (<pq>/NC/state_NC_2024.parquet)")
-    for p in (p_fit, p_year, p_all):
+    for p in (p_fit, p_year, p_demo, p_all):
         p.add_argument("--out", default="outputs", help="folder for the result files")
+    for p in (p_demo, p_all):
+        p.add_argument("--names", default=None, help="optional lender names: JSON {lei: name} or CSV lei,name")
     args = parser.parse_args()
 
     if args.command in ("prep", "all"):
@@ -712,6 +835,8 @@ def main():
         run_fit(args.pq, args.out)
     if args.command in ("by-year", "all"):
         run_by_year(args.pq, args.out)
+    if args.command in ("demographics", "all"):
+        run_demographics(args.pq, args.out, args.names)
 
 
 if __name__ == "__main__":
