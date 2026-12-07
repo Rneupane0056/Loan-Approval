@@ -1,0 +1,4 @@
+,Spearman with main index,same bottom-3,same top-3
+race/ethnicity comparisons only,0.810571804729975,1.0,2.0
+without the tract comparison,0.9588762482121534,1.0,3.0
+no shrinkage,0.9136619909284557,1.0,0.0
