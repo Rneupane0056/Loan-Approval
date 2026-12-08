@@ -8,3 +8,5 @@ https://ffiec.cfpb.gov/documentation/publications/modified-lar/resources/data-di
 AI was used as an assistant when coming up with related work for this topic, and research, though the findings were ultimately made by us.
 
 AI was used in the RF model cross validation and metrics decision making process (I had it help me understand and explain some helpful metrics and tests to make the model and testing more robust).
+
+AI was used in the Logistic Regression process, helping convert categorical variables to be used within the model.
