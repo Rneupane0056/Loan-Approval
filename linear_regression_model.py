@@ -696,6 +696,7 @@ def run_by_year(pq_dir, out_dir):
 #     A. Does adding race, ethnicity and sex as inputs change the fit or the lender ranking?
 #     B. Price gaps by group: raw, and after loan features and lender are held fixed.
 #     C. Lender by lender: do Black borrowers pay more than White borrowers at the same lender?
+#     D. Which lenders price most and least evenly across all groups (and is that stable)?
 #   Not proof of discrimination: HMDA has no credit score.
 # ========================================================================================
 DEMOGRAPHIC_INPUTS = ["race", "ethnicity", "sex"]
@@ -725,8 +726,42 @@ def load_lender_names(path):
     return pd.read_csv(path).set_index("lei")["name"]
 
 
+EVENNESS_GROUPS = ["Black or African American", "Hispanic or Latino", "Asian", "Female"]
+
+
+def lender_gaps(nc, col, grp, ref, min_loans=MIN_GROUP_LOANS):
+    """Per lender: mean leftover price for `grp` minus for `ref` (percentage points), with its
+    standard error and a shrunk value. Lenders need >= min_loans loans from each group."""
+    s = nc[nc[col].isin([grp, ref])].assign(in_group=lambda x: x[col] == grp)
+    st = s.groupby(["lei", "in_group"]).leftover.agg(["mean", "var", "size"]).unstack()
+    t = pd.DataFrame({"n_group": st["size"][True], "n_reference": st["size"][False],
+                      "gap": st["mean"][True] - st["mean"][False],
+                      "gap_se": np.sqrt(st["var"][True] / st["size"][True] + st["var"][False] / st["size"][False])})
+    t = t[(t.n_group >= min_loans) & (t.n_reference >= min_loans)].dropna()
+    if len(t) >= 5:
+        t["gap_shrunk"] = shrink(t.gap.values, t.gap_se.values)
+    return t
+
+
+def evenness_scores(nc, min_loans=MIN_GROUP_LOANS):
+    """Fairness on price across groups, one score per lender.
+
+    For each lender with enough loans from every group in EVENNESS_GROUPS: the average size
+    (ignoring direction) of its shrunk price gaps in basis points. 0 = every group pays the same
+    as its reference group at that lender; larger = bigger differences between groups.
+    """
+    contrasts = {g: (c, r) for c, g, r in GROUP_CONTRASTS if g in EVENNESS_GROUPS}
+    gaps = pd.DataFrame({g: lender_gaps(nc, c, g, r, min_loans).get("gap_shrunk") for g, (c, r) in contrasts.items()})
+    gaps = 100 * gaps.dropna()                                   # percentage points -> basis points
+    out = gaps.rename(columns=lambda g: f"gap_bp_{g.split()[0].lower()}")
+    out["mean_abs_gap_bp"] = gaps.abs().mean(axis=1)
+    out["largest_gap_bp"] = gaps.abs().max(axis=1)
+    return out.sort_values("mean_abs_gap_bp")
+
+
 def run_demographics(pq_dir, out_dir, names_path=None):
     """Fit the price model with and without race, ethnicity and sex, and compare."""
+    os.makedirs(out_dir, exist_ok=True)
     nc, _ = build_nc_sample(pq_dir)
     train, test = nc[nc.split == "train"], nc[nc.split == "test"]
     year_means = train.groupby("activity_year").spread.mean()
@@ -773,15 +808,9 @@ def run_demographics(pq_dir, out_dir, names_path=None):
     lender_names = load_lender_names(names_path)
     frames, summary = [], {}
     for col, grp, ref in GROUP_CONTRASTS:
-        s = nc[nc[col].isin([grp, ref])].assign(in_group=lambda x: x[col] == grp)
-        st = s.groupby(["lei", "in_group"]).leftover.agg(["mean", "var", "size"]).unstack()
-        t = pd.DataFrame({"n_group": st["size"][True], "n_reference": st["size"][False],
-                          "gap": st["mean"][True] - st["mean"][False],
-                          "gap_se": np.sqrt(st["var"][True] / st["size"][True] + st["var"][False] / st["size"][False])})
-        t = t[(t.n_group >= MIN_GROUP_LOANS) & (t.n_reference >= MIN_GROUP_LOANS)].dropna()
+        t = lender_gaps(nc, col, grp, ref)
         if len(t) < 5:
             continue
-        t["gap_shrunk"] = shrink(t.gap.values, t.gap_se.values)
         t["group"], t["reference"] = grp, ref
         if lender_names is not None:
             t["name"] = t.index.map(lender_names)
@@ -791,7 +820,23 @@ def run_demographics(pq_dir, out_dir, names_path=None):
         frames.append(t.reset_index())
     out["lender_by_lender_summary"] = summary
 
-    os.makedirs(out_dir, exist_ok=True)
+    # D. Which lenders price most evenly across groups? Plus a stability check on two random halves.
+    even = evenness_scores(nc)
+    even["loans"] = nc.groupby("lei").size().reindex(even.index)
+    if lender_names is not None:
+        even["name"] = even.index.map(lender_names)
+    half = np.random.RandomState(5).rand(len(nc)) < 0.5
+    a, b = evenness_scores(nc[half], MIN_GROUP_LOANS // 2), evenness_scores(nc[~half], MIN_GROUP_LOANS // 2)
+    both = a.mean_abs_gap_bp.to_frame("a").join(b.mean_abs_gap_bp.rename("b"), how="inner").loc[lambda d: d.index.isin(even.index)]
+    k = 10
+    out["evenness"] = dict(
+        lenders_ranked=len(even), groups=EVENNESS_GROUPS,
+        median_mean_abs_gap_bp=float(even.mean_abs_gap_bp.median()),
+        split_half_spearman=float(spearmanr(both.a, both.b).correlation),
+        most_even_10_overlap_between_halves=len(set(both.a.nsmallest(k).index) & set(both.b.nsmallest(k).index)),
+        least_even_10_overlap_between_halves=len(set(both.a.nlargest(k).index) & set(both.b.nlargest(k).index)))
+    even.reset_index().to_csv(os.path.join(out_dir, "lender_evenness.csv"), index=False)
+
     with open(os.path.join(out_dir, "demographics_results.json"), "w") as fh:
         json.dump(out, fh, indent=2, default=float)
     pd.DataFrame(gaps).to_csv(os.path.join(out_dir, "price_gaps_by_group.csv"), index=False)
