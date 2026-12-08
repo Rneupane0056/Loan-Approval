@@ -3,3 +3,8 @@
 The data can be found at https://ffiec.cfpb.gov/data-publication/modified-lar/2024
 
 https://ffiec.cfpb.gov/documentation/publications/modified-lar/resources/data-dictionaries/mlar-dd-2018-onward
+
+
+AI was used as an assistant when coming up with related work for this topic, and research, though the findings were ultimately made by us.
+
+AI was used in the RF model cross validation and metrics decision making process (I had it help me understand and explain some helpful metrics and tests to make the model and testing more robust).
